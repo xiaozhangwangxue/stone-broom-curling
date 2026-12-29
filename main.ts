@@ -5,10 +5,22 @@
 // The dossier itself is assembled by the provided vendor module; this file
 // owns the staging contract: copy game/, copy screenshots/, write dossier.json,
 // and refuse loudly (exit 1) when a cap is blown.
+//
+// Paths: the grader runs `node /bot/main.ts` with cwd = / (never the repo's
+// own directory), so everything is resolved from this file's own location
+// (import.meta.url), and the output directory from the env it sets. The
+// /output contract also wants every staged file 0644 and every directory 0755,
+// so the copies are normalized after staging — copyFileSync preserves the
+// source mode, and in the grader's container the repo's files are read-only.
 
-import { mkdirSync, cpSync, existsSync, writeFileSync, readdirSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { chmodSync, mkdirSync, cpSync, existsSync, writeFileSync, readdirSync, statSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const GAME_DIR = join(HERE, 'game');
+const SHOTS_DIR = join(HERE, 'screenshots');
 
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const out = resolve(OUT);
@@ -27,18 +39,36 @@ function imageFiles(dir: string): string[] {
   return readdirSync(dir).filter((n) => /\.(png|jpe?g)$/i.test(n)).sort();
 }
 
+/** Every staged file 0644, every directory 0755 — the /output contract. */
+function normalizeModes(dir: string): void {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) {
+      chmodSync(p, 0o755);
+      normalizeModes(p);
+    } else if (e.isFile()) {
+      chmodSync(p, 0o644);
+    }
+  }
+}
+
 function main(): void {
   // 1. game/ — the whole playable tree.
   mkdirSync(join(out, 'game'), { recursive: true });
-  cpSync('game', join(out, 'game'), { recursive: true });
+  cpSync(GAME_DIR, join(out, 'game'), { recursive: true });
 
   // 2. screenshots/ — the dossier's images, first by name is the cover.
   mkdirSync(join(out, 'screenshots'), { recursive: true });
-  if (existsSync('screenshots')) {
-    cpSync('screenshots', join(out, 'screenshots'), { recursive: true });
+  if (existsSync(SHOTS_DIR)) {
+    cpSync(SHOTS_DIR, join(out, 'screenshots'), { recursive: true });
   }
 
-  // 3. dossier.json — the vendor builds it from what we just staged.
+  // 3. the copies follow the /output mode contract (copyFileSync keeps the
+  //    source mode, and the grader's repo mount is read-only).
+  normalizeModes(join(out, 'game'));
+  normalizeModes(join(out, 'screenshots'));
+
+  // 4. dossier.json — the vendor builds it from what we just staged.
   try {
     const bytes = buildDossier(out, CAPS);
     writeFileSync(join(out, 'dossier.json'), bytes);
