@@ -8,12 +8,13 @@
 //
 // Paths: the grader runs `node /bot/main.ts` with cwd = / (never the repo's
 // own directory), so everything is resolved from this file's own location
-// (import.meta.url), and the output directory from the env it sets. The
-// /output contract also wants every staged file 0644 and every directory 0755,
-// so the copies are normalized after staging — copyFileSync preserves the
-// source mode, and in the grader's container the repo's files are read-only.
+// (import.meta.url), and the output directory from the env it sets. Files are
+// staged by reading their bytes and writing them fresh (not copyFileSync,
+// which preserves the source mode, and the grader's /bot is mounted
+// read-only), so every staged file is 0644 and every directory 0755 — the
+// /output contract — straight from creation.
 
-import { chmodSync, mkdirSync, cpSync, existsSync, writeFileSync, readdirSync, statSync } from 'node:fs';
+import { mkdirSync, existsSync, readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
@@ -39,36 +40,39 @@ function imageFiles(dir: string): string[] {
   return readdirSync(dir).filter((n) => /\.(png|jpe?g)$/i.test(n)).sort();
 }
 
-/** Every staged file 0644, every directory 0755 — the /output contract. */
-function normalizeModes(dir: string): void {
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    const p = join(dir, e.name);
+/**
+ * Copies a directory tree by reading every file and writing it fresh at the
+ * destination: a plain write lands as 0644 (and each directory 0755), which
+ * both the /output contract wants and a mode-preserving copy would not give
+ * (the grader's /bot is mounted read-only, and 0444 copies would stay 0444).
+ */
+function copyTreeFresh(src: string, dest: string): void {
+  mkdirSync(dest, { recursive: true });
+  for (const e of readdirSync(src, { withFileTypes: true })) {
+    const from = join(src, e.name);
+    const to = join(dest, e.name);
     if (e.isDirectory()) {
-      chmodSync(p, 0o755);
-      normalizeModes(p);
+      copyTreeFresh(from, to);
     } else if (e.isFile()) {
-      chmodSync(p, 0o644);
+      writeFileSync(to, readFileSync(from));
+    } else {
+      throw new Error(`staging ${from}: not a file or directory`);
     }
   }
 }
 
 function main(): void {
-  // 1. game/ — the whole playable tree.
-  mkdirSync(join(out, 'game'), { recursive: true });
-  cpSync(GAME_DIR, join(out, 'game'), { recursive: true });
+  // 1. game/ — the whole playable tree, written fresh into the output.
+  copyTreeFresh(GAME_DIR, join(out, 'game'));
 
   // 2. screenshots/ — the dossier's images, first by name is the cover.
-  mkdirSync(join(out, 'screenshots'), { recursive: true });
   if (existsSync(SHOTS_DIR)) {
-    cpSync(SHOTS_DIR, join(out, 'screenshots'), { recursive: true });
+    copyTreeFresh(SHOTS_DIR, join(out, 'screenshots'));
+  } else {
+    mkdirSync(join(out, 'screenshots'), { recursive: true });
   }
 
-  // 3. the copies follow the /output mode contract (copyFileSync keeps the
-  //    source mode, and the grader's repo mount is read-only).
-  normalizeModes(join(out, 'game'));
-  normalizeModes(join(out, 'screenshots'));
-
-  // 4. dossier.json — the vendor builds it from what we just staged.
+  // 3. dossier.json — the vendor builds it from what we just staged.
   try {
     const bytes = buildDossier(out, CAPS);
     writeFileSync(join(out, 'dossier.json'), bytes);
